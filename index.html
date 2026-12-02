@@ -1,12 +1,11 @@
 <!DOCTYPE html>
-<html lang="es">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<html lang="es"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tablero de Deuda — Clientes</title>
-<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.googleapis.com/">
 <!-- Poppins: tipografía oficial de FYO. Es la misma que usan los gráficos del reporte. -->
-<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
@@ -2111,6 +2110,144 @@ function DropZone({label,hint,file,onFile,icon}){
     file?h('div',{className:'dz-file'},'✓ '+file.name):h('div',{className:'dz-hint'},hint)
   );
 }
+// ═══ COBROS PROYECTADOS (vista para FASA) ═══
+// Proyección de acreditación de los cheques / RI Interbanking pendientes de aplicar (mismos registros que la
+// tarjeta "Cheques / Interbanking": RI en $ de la Cta Cte aplicada, concepto cheque o Interbanking, saldo >= $1.000).
+// Fecha de acreditación = Fecha de Vencimiento del RI (si cae en día no hábil, pasa al hábil siguiente) + N días hábiles de clearing.
+// Feriados nacionales con impacto bancario. VERIFICAR / COMPLETAR los de 2027 cuando salga el decreto de puentes.
+const FERIADOS_AR=new Set([
+  // 2026
+  '2026-01-01','2026-02-16','2026-02-17','2026-03-23','2026-03-24','2026-04-02','2026-04-03',
+  '2026-05-01','2026-05-25','2026-06-15','2026-06-20','2026-07-09','2026-07-10','2026-08-17',
+  '2026-10-12','2026-11-23','2026-12-07','2026-12-08','2026-12-25',
+  // 2027 (sin puentes turísticos todavía)
+  '2027-01-01','2027-02-08','2027-02-09','2027-03-24','2027-03-25','2027-03-26','2027-04-02',
+  '2027-05-25','2027-06-17','2027-07-09','2027-08-16','2027-10-11','2027-11-22','2027-12-08',
+]);
+const COBROS_STORAGE_KEY='tablero_cobros_snapshots_v1';
+const DIAS_SEM=['dom','lun','mar','mié','jue','vie','sáb'];
+function isoD(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+function ddmm(d){return String(d.getDate()).padStart(2,'0')+'/'+String(d.getMonth()+1).padStart(2,'0');}
+function esHabil(d){const w=d.getDay();return w!==0&&w!==6&&!FERIADOS_AR.has(isoD(d));}
+function proxHabil(d){const x=new Date(d);while(!esHabil(x))x.setDate(x.getDate()+1);return x;}
+function sumarHabiles(d,n){const x=proxHabil(d);let k=0;while(k<n){x.setDate(x.getDate()+1);if(esHabil(x))k++;}return x;}
+function lunesDe(d){const x=new Date(d);x.setDate(x.getDate()-((x.getDay()+6)%7));return x;}
+function chequeKey(c){return [c._c,c.numero,Math.round((c.importeARS||0)*100)].join('|');}
+function fmtARS(v){return '$ '+(v||0).toLocaleString('es-AR',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function fmtUSDc(v){return 'USD '+(v||0).toLocaleString('es-AR',{minimumFractionDigits:0,maximumFractionDigits:0});}
+
+function buildCobros(cheques,hoy,diasClearing,nDias,tc){
+  const lista=cheques.filter(c=>c._d).map(c=>{
+    const acred=sumarHabiles(c._d,diasClearing);
+    return{...c,acred,usd:tc?(c.importeARS||0)/tc:0,key:chequeKey(c)};
+  });
+  const dias=[];let x=proxHabil(hoy);
+  while(dias.length<nDias){dias.push(new Date(x));x.setDate(x.getDate()+1);x=proxHabil(x);}
+  const fin=dias[dias.length-1];
+  const mk=(key,label,tipo,items)=>({key,label,tipo,items:items.sort((a,b)=>b.importeARS-a.importeARS),
+    n:items.length,ars:items.reduce((s,c)=>s+(c.importeARS||0),0),usd:items.reduce((s,c)=>s+c.usd,0)});
+  const buckets=[];
+  const atrasados=lista.filter(c=>c.acred<hoy);
+  if(atrasados.length)buckets.push(mk('atrasados','Acreditación ya pasada (a confirmar)','alerta',atrasados));
+  dias.forEach(d=>{const k=isoD(d);buckets.push(mk(k,DIAS_SEM[d.getDay()]+' '+ddmm(d),'dia',lista.filter(c=>c.acred>=hoy&&isoD(c.acred)===k)));});
+  const semanas={};
+  lista.filter(c=>c.acred>fin).forEach(c=>{const k=isoD(lunesDe(c.acred));(semanas[k]=semanas[k]||[]).push(c);});
+  Object.keys(semanas).sort().forEach(k=>{const[y,m,d]=k.split('-').map(Number);
+    buckets.push(mk('sem-'+k,'Semana del '+ddmm(new Date(y,m-1,d)),'semana',semanas[k]));});
+  let acum=0;buckets.forEach(b=>{if(b.tipo!=='alerta')acum+=b.usd;b.acumUSD=acum;});
+  return{buckets,lista,dias};
+}
+
+// Guarda en este navegador las claves de cheques de la última carga de cada día para marcar los "nuevos"
+function snapshotNuevos(keys){
+  const hoyK=isoD(new Date());
+  let s={};try{s=JSON.parse(localStorage.getItem(COBROS_STORAGE_KEY)||'{}')}catch(e){}
+  if(s.fechaUltima&&s.fechaUltima!==hoyK){s.fechaAnterior=s.fechaUltima;s.keysAnterior=s.keysUltima;}
+  s.fechaUltima=hoyK;s.keysUltima=keys;
+  try{localStorage.setItem(COBROS_STORAGE_KEY,JSON.stringify(s))}catch(e){}
+  return{fechaAnterior:s.fechaAnterior||null,anteriores:s.keysAnterior?new Set(s.keysAnterior):null};
+}
+
+function exportCobros(buckets,tc,diasClearing){
+  const wb=XLSX.utils.book_new();
+  const res=[['Período','Cheques','Importe ARS','Importe USD','Acumulado USD']];
+  buckets.forEach(b=>res.push([b.label,b.n,b.ars,b.usd,b.tipo==='alerta'?null:b.acumUSD]));
+  const ws1=XLSX.utils.aoa_to_sheet(res);ws1['!cols']=[{wch:36},{wch:10},{wch:20},{wch:16},{wch:16}];
+  XLSX.utils.book_append_sheet(wb,ws1,'Resumen');
+  const det=[['Período','Cliente','Comprobante','Concepto','Fecha comprobante','Fecha vencimiento','Fecha acreditación','Importe ARS','Importe USD']];
+  buckets.forEach(b=>b.items.forEach(c=>det.push([b.label,c._c,c.numero,c.concepto||'',fmtDate(c.fechaEmision),fmtDate(c.fechaPago),c.acred.toLocaleDateString('es-AR'),c.importeARS,c.usd])));
+  const ws2=XLSX.utils.aoa_to_sheet(det);ws2['!cols']=[{wch:30},{wch:40},{wch:22},{wch:24},{wch:14},{wch:14},{wch:18},{wch:18},{wch:14}];
+  XLSX.utils.book_append_sheet(wb,ws2,'Detalle cheques');
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([['Parámetro','Valor'],['TC',tc],['Días hábiles de clearing',diasClearing],['Generado',new Date().toLocaleString('es-AR')]]),'Parámetros');
+  const out=XLSX.write(wb,{bookType:'xlsx',type:'array'});
+  const url=URL.createObjectURL(new Blob([out],{type:'application/octet-stream'}));
+  Object.assign(document.createElement('a'),{href:url,download:`Cobros_proyectados_${isoD(new Date())}.xlsx`}).click();
+  URL.revokeObjectURL(url);
+}
+
+function CobrosView({cheques:todos,tc}){
+  const[diasClearing,setDiasClearing]=useState(2);
+  const[concepto,setConcepto]=useState('todos');
+  const cheques=React.useMemo(()=>(todos||[]).filter(c=>concepto==='todos'?true:concepto==='ib'?/interbanking/i.test(c.concepto||''):!/interbanking/i.test(c.concepto||'')),[todos,concepto]);
+  const[nDias,setNDias]=useState(10);
+  const[abierto,setAbierto]=useState(null);
+  const hoy=React.useMemo(()=>{const d=new Date();d.setHours(0,0,0,0);return d;},[]);
+  const{buckets,lista}=React.useMemo(()=>buildCobros(cheques||[],hoy,diasClearing,nDias,tc),[cheques,hoy,diasClearing,nDias,tc]);
+  const nuevosInfo=React.useMemo(()=>snapshotNuevos((todos||[]).map(chequeKey)),[todos]);
+  const esNuevo=c=>nuevosInfo.anteriores?!nuevosInfo.anteriores.has(c.key):false;
+  const nuevos=lista.filter(esNuevo);
+  const diarios=buckets.filter(b=>b.tipo==='dia');
+  const sumU=arr=>arr.reduce((s,b)=>s+b.usd,0),sumA=arr=>arr.reduce((s,b)=>s+b.ars,0);
+  const prox5=diarios.slice(0,5),proxN=diarios;
+  const futuros=buckets.filter(b=>b.tipo!=='alerta');
+  const th=(t,al)=>h('th',{style:{textAlign:al||'right',cursor:'default'}},t);
+  const td=(t,st)=>h('td',{style:{textAlign:'right',fontFamily:'var(--font-mono)',...(st||{})}},t);
+
+  return h('section',{className:'results-section'},
+    h('div',{className:'section-header'},
+      h('h2',{},'Cobros proyectados · cheques e Interbanking'),
+      h('p',{},'RI de la Cta Cte pendientes de aplicar. Acreditación estimada = fecha de vencimiento del RI + '+diasClearing+' días hábiles de clearing (sin fines de semana ni feriados). Montos en USD al TC $'+(tc||0).toLocaleString('es-AR')+'.')),
+    h('div',{className:'summary-strip'},
+      h(SummaryCard,{label:'Próximos 5 días hábiles (USD)',value:sumU(prox5),sub:fmtARS(sumA(prox5))+' · '+prox5.reduce((s,b)=>s+b.n,0)+' valores',accent:'green'}),
+      h(SummaryCard,{label:'Próximos '+nDias+' días hábiles (USD)',value:sumU(proxN),sub:fmtARS(sumA(proxN))+' · '+proxN.reduce((s,b)=>s+b.n,0)+' valores',accent:'green'}),
+      h(SummaryCard,{label:'Total a acreditar (USD)',value:sumU(futuros),sub:fmtARS(sumA(futuros))+' · '+futuros.reduce((s,b)=>s+b.n,0)+' valores',accent:'navy'}),
+      h(SummaryCard,{label:nuevosInfo.anteriores?'Nuevos desde '+nuevosInfo.fechaAnterior.split('-').reverse().join('/'):'Nuevos desde la última carga',
+        value:nuevos.reduce((s,c)=>s+c.usd,0),sub:nuevosInfo.anteriores?nuevos.length+' nuevos':'Se calcula a partir de la próxima carga en este navegador'}),
+    ),
+    h('div',{className:'params-mini-bar',style:{gap:16,flexWrap:'wrap',alignItems:'center',color:'#fff'}},
+      h('label',{},'Días hábiles de clearing: ',h('input',{type:'number',min:0,max:5,value:diasClearing,style:{width:52},onChange:e=>setDiasClearing(Math.max(0,parseInt(e.target.value)||0))})),
+      h('label',{},'Horizonte diario (días hábiles): ',h('input',{type:'number',min:5,max:30,value:nDias,style:{width:52},onChange:e=>setNDias(Math.min(30,Math.max(1,parseInt(e.target.value)||10)))})),
+      h('label',{},'Ver: ',h('select',{value:concepto,onChange:e=>setConcepto(e.target.value)},
+        h('option',{value:'todos'},'Cheques + Interbanking'),h('option',{value:'chq'},'Solo cheques'),h('option',{value:'ib'},'Solo RI Interbanking'))),
+      h('button',{className:'btn btn-primary',onClick:()=>exportCobros(buckets,tc,diasClearing)},'↓ Exportar cobros a Excel'),
+    ),
+    h('div',{className:'seg-table-wrap'},
+      h('table',{className:'seg-table'},
+        h('thead',{},h('tr',{},th('Fecha de acreditación','left'),th('Valores'),th('Importe ARS'),th('Importe USD'),th('Acumulado USD'),th('Nuevos'))),
+        h('tbody',{},buckets.flatMap(b=>{
+          const nNuevos=b.items.filter(esNuevo).length;
+          const estilo=b.tipo==='alerta'?{background:'#fff5f5',color:'var(--red)'}:b.tipo==='semana'?{background:'var(--gray-50)'}:{};
+          const filas=[h('tr',{key:b.key,style:{cursor:b.n?'pointer':'default',...estilo},onClick:()=>b.n&&setAbierto(abierto===b.key?null:b.key)},
+            h('td',{style:{fontWeight:600}},(b.n?(abierto===b.key?'▾ ':'▸ '):'  ')+b.label),
+            td(b.n||'—'),td(b.n?fmtARS(b.ars):'—'),td(b.n?fmtUSDc(b.usd):'—',{fontWeight:700}),
+            td(b.tipo==='alerta'?'':fmtUSDc(b.acumUSD)),
+            td(nNuevos?h('span',{className:'tab-badge'},'+'+nNuevos):''))];
+          if(abierto===b.key)b.items.forEach((c,i)=>filas.push(h('tr',{key:b.key+'-'+i,style:{fontSize:'.72rem',background:'#f8fbff'}},
+            h('td',{style:{paddingLeft:28}},(esNuevo(c)?'🆕 ':'')+c._c),
+            td((c.numero||'—')+(c.concepto?' · '+c.concepto:'')),
+            td('Vto. '+fmtDate(c.fechaPago)+' → acred. '+c.acred.toLocaleDateString('es-AR')),
+            td(fmtARS(c.importeARS)),td(fmtUSDc(c.usd)),td(''))));
+          return filas;
+        })),
+        h('tfoot',{},h('tr',{},h('td',{},'TOTAL A ACREDITAR'),td(futuros.reduce((s,b)=>s+b.n,0)),td(fmtARS(sumA(futuros))),td(fmtUSDc(sumU(futuros))),td(''),td(nuevos.length?'+'+nuevos.length:'')))
+      )
+    ),
+    h('div',{className:'legend-bar'},
+      h('span',{className:'leg'},'Clic en una fila para ver el detalle · Mismos RI que la tarjeta "Cheques / Interbanking" del tablero · Los "nuevos" se comparan contra la última carga de un día anterior en este navegador · Feriados cargados hasta 2027 (revisar puentes)'))
+  );
+}
+// ═══ FIN COBROS PROYECTADOS ═══
+
 function SummaryCard({label,value,sub,accent}){
   return h('div',{className:'summary-card'+(accent?' '+accent:'')},
     h('div',{className:'sc-label'},label),h('div',{className:'sc-value'},fmtUSD(value)),
@@ -3228,6 +3365,7 @@ function App(){
           h('button',{className:'nav-tab'+(navTab==='seguimiento'?' active':''),onClick:()=>setNavTab('seguimiento')},'🚨 Seguimiento de Cobranza'),
           h('button',{className:'nav-tab'+(navTab==='deudavencida'?' active':''),onClick:()=>setNavTab('deudavencida')},'📅 Deuda Vencida'),
           h('button',{className:'nav-tab'+(navTab==='reporte'?' active':''),onClick:()=>setNavTab('reporte')},'📧 Reporte de Deuda'),
+          h('button',{className:'nav-tab'+(navTab==='cobros'?' active':''),onClick:()=>setNavTab('cobros')},'💵 Cobros proyectados'),
         ),
         h('div',{className:'header-espacio'})
       ),
@@ -3257,6 +3395,7 @@ function App(){
             navTab==='seguimiento'?'Seguimiento de Cobranza'
             :navTab==='deudavencida'?'Deuda Vencida'
             :navTab==='reporte'?'Reporte semanal de deuda vencida'
+            :navTab==='cobros'?'Cobros proyectados'
             :(esCons?'Consolidado por mes':activePeriod.label)))),
       h('div',{className:'ph-meta'},
         h('div',{},'Fecha del tablero: '+fmtFechaISO(params.fechaTablero)),
@@ -3375,6 +3514,8 @@ function App(){
         precios:params.precios,dvState,onDvState:setDvState,sinNegocios:result.sinNegocios,
       }),
 
+      result&&navTab==='cobros'&&h(CobrosView,{cheques:result.recs.chq,tc:params.tc}),
+
       result&&navTab==='reporte'&&h(ReporteView,{
         filas:dvAll,corte:dvCorte,sinNegocios:result.sinNegocios,
       }),
@@ -3386,5 +3527,6 @@ function App(){
 }
 ReactDOM.createRoot(document.getElementById('root')).render(h(App));
 </script>
-</body>
-</html>
+
+
+</body></html>
