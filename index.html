@@ -1587,16 +1587,21 @@ return {armarMail,armarEnvio,vistaPrevia,saludo,parrafo,etiqueta,tabla,tarjeta,b
 const REP_MIN_DESCUBIERTO=1000;   // USD: piso de descubierto para listar un cliente
 const REP_LIMITE_MAS30=0.20;      // regla del 20%
 
-// "281 mil usd" → 281000 · "1.043.566 usd" → 1043566. Sin "mil" ni "usd" no es un importe
-// (así "Envía pagos 7/11" no se confunde con un monto).
+// "USD 55.499" → 55499 · "281 mil usd" → 281000 · "1.043.566 usd" → 1043566.
+// La moneda puede ir ANTES del número —así los escribe el propio tablero:
+// "Cheques en cartera - USD 17.882"— o después. Un número sin moneda no cuenta,
+// para que "Ctto 299877" o "Envía pagos 7/11" no se confundan con un importe.
+// Si hay varios importes se suman: "USD 65.856 / Ctto 278371 pte de entrega - USD 9.000".
+const REP_MONEDA='usd|u\\$[sd]|us\\$|d[oó]lares';
 function montoDeTexto(txt){
   if(!txt)return 0;
-  let total=0,m;const re=/(\d[\d.,]*)\s*(mil)?\s*(usd|u\$s|dólares)?/gi;
+  const re=new RegExp('(?:('+REP_MONEDA+')\\s*)?(\\d[\\d.,]*)\\s*(mil)?\\s*('+REP_MONEDA+')?','gi');
+  let total=0,m;
   while((m=re.exec(txt.toString()))){
-    if(!m[2]&&!m[3])continue;
-    const n=parseFloat(m[1].replace(/\./g,'').replace(',','.'));
+    if(!m[1]&&!m[3]&&!m[4])continue;
+    const n=parseFloat(m[2].replace(/\./g,'').replace(',','.'));
     if(!isFinite(n))continue;
-    total+=m[2]?n*1000:n;
+    total+=m[3]?n*1000:n;
   }
   return total;
 }
@@ -1615,16 +1620,19 @@ function armarReporte(filas,corte){
   const clientes=vivas.map(r=>{
     const vencido=r.total,b=r.buckets||[0,0,0,0];
     const mas30=b[1]+b[2]+b[3];
-    // Cubierto: lo que el tablero ya cruza. Si no hay nada cruzado, se toma el importe
-    // del comentario: es el único lugar donde hoy viven las plataformas (Nera / Procampo).
+    // Cubierto. Si el comentario se editó a mano en Deuda Vencida, manda lo que dice
+    // el comentario: es la corrección de quien conoce el caso, y si no nombra ningún
+    // importe el cubierto queda en cero. Sin editar se usa lo que cruza el tablero y,
+    // si no cruza nada, el importe del comentario automático (ahí viven Nera / Procampo).
     const cruzado=(r.chqTotal||0)+(r.cttoTotal||0);
-    const cubierto=cruzado>0?cruzado:montoDeTexto(r.comentario);
+    const delComentario=montoDeTexto(r.comentario);
+    const cubierto=r.editado?delComentario:(cruzado>0?cruzado:delComentario);
     const vencidos=(r.contratos||[]).filter(c=>{
       const d=c.fechaEntrega?parseDate(c.fechaEntrega):null;
       return d&&d.getTime()<corte.getTime();
     });
     return{cliente:r.cliente,vencido,buckets:b,mas30,cubierto,
-      origenCubierto:cruzado>0?'cruzado':(cubierto>0?'comentario':'sin respaldo'),
+      origenCubierto:r.editado?'comentario editado':(cruzado>0?'cruzado':(cubierto>0?'comentario':'sin respaldo')),
       descubierto:Math.max(0,vencido-cubierto),
       incumplimiento:vencidos.length>0,contratos:r.contratos||[],comentario:r.comentario||''};
   });
@@ -1997,6 +2005,7 @@ async function generarExcelReporte(R){
   const rN=rG+36;
   ['Cubierto = cheques en cartera (RI pendientes de aplicar de la cuenta corriente) + contratos de canje pendientes de entrega + plataformas (Nera / Procampo) informadas en el comentario.',
    'Descubierto = vencido − cubierto, con piso en cero. Se listan los clientes con descubierto de USD 1.000 o más, o con un contrato cuya entrega ya venció.',
+   'Cuando el comentario se edita a mano en el tablero, el cubierto es el importe que figura en ese comentario.',
    'Fuente: Cta Cte Clientes y Reporte Pos. Contratos de Canje, procesados por el Tablero de Deuda. Los clientes quitados y los comentarios editados a mano en el tablero se respetan tal cual.',
   ].forEach((t,i)=>{const c=ws.getCell(rN+i,2);c.value=t;c.font=fu(8,false,C.gris,true);});
 
@@ -3103,6 +3112,7 @@ function ReporteView({filas,corte,sinNegocios}){
     h('div',{className:'dv-legend'},
       h('span',{},'Importes en USD, exactos. Respeta los clientes quitados con ✕ y los comentarios editados en Deuda Vencida.'),
       h('span',{},'Cubierto = cheques en cartera + contratos pendientes de entrega. Si un cliente no tiene nada cruzado, se toma el importe que figure en su comentario (ahí viven hoy las plataformas Nera / Procampo).'),
+      h('span',{},'Si editás el comentario a mano en Deuda Vencida, el cubierto pasa a ser el importe que escribas ahí (si no escribís ninguno, queda en cero) y el descubierto se recalcula solo.'),
       h('span',{},'Se listan los clientes con descubierto de USD '+REP_MIN_DESCUBIERTO.toLocaleString('es-AR')+' o más. Los que tienen el vencido cubierto van a la última línea, que se abre para ver el detalle.'),
       h('span',{},'Los filtros y el orden son solo para mirar en pantalla: el mail y el Excel siempre salen con el reporte completo, ordenado por descubierto.'),
       sinNegocios&&h('span',{},'No se cargó el Excel de Negocios: el reporte toma solo cuenta corriente, igual que Deuda Vencida.'))
