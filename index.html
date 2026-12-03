@@ -460,6 +460,8 @@ td.dv-c-quitar{text-align:center;padding:6px 6px!important}
   body.print-detalle .mini-table tfoot{display:table-row-group}
 }
 
+.cotiz-nueva{background:#FEF3C7;border:1px solid #FCD34D;color:#92400E;border-radius:20px;padding:2px 10px;font-weight:600}
+@media print{.cotiz-nueva{display:none}}
 </style>
 </head>
 <body><div id="root"></div>
@@ -693,7 +695,8 @@ function inPeriodD(d,s,e){
 }
 
 function parseCta(wb){
-  const rows=sheetToRows(wb);if(!rows.length)return[];
+  const rows=sheetToRows(wb);
+  if(!rows.length){const v=[];v.faltanClave=['el archivo está vacío'];return v;}
   const h=rows[0].map(x=>(x||'').toString());
   const cC=findCol(h,['Nombre del Productor','Productor','Cliente','Nombre']);
   const cComp=findCol(h,['Comprobante']);
@@ -703,6 +706,10 @@ function parseCta(wb){
   const cTC=findCol(h,['Tipo de Cambio','TipoCambio','TC']);
   const cCuit=findCol(h,['^CUIT$','CUIT']);
   const out=[];const excl={tc:0,comp:0};
+  // Si faltan estas columnas el archivo no es una Cta Cte: sin ellas no hay nada que leer
+  // y el tablero abriría vacío, que es peor que fallar (se podría publicar así).
+  out.faltanClave=[['Nombre del Productor',cC],['Saldo en dólares',cS],['Fecha Vencimiento',cFvto]]
+    .filter(([,i])=>i<0).map(([n])=>n);
   // Directorio nombre → CUIT armado con TODAS las filas, incluso las que la limpieza descarta:
   // un cliente cuya cta cte sólo tiene RG/RI/CD (o movimientos en $) igual conserva su CUIT
   // para mostrarlo, aunque su deuda venga de otro archivo (ej. Pte de Facturar).
@@ -956,6 +963,11 @@ function processFiles(files,params){
     .then(([wCta,wNeg,wCanje,wCli])=>{
       const recCta=parseCta(wCta),recNeg=wNeg?parseNegocios(wNeg):[],
             recChq=parseChequesCta(wCta,tc),recCanje=parseCanjes(wCanje,tc,precios);
+      if(recCta.faltanClave&&recCta.faltanClave.length)
+        throw new Error('el archivo de Cuenta Corriente no se puede leer: '+
+          (recCta.faltanClave[0]==='el archivo está vacío'?'está vacío.'
+            :'le faltan las columnas '+recCta.faltanClave.join(', ')+'.')+
+          ' Tiene que ser la bajada cruda de la Cta Cte aplicada (Algoritmo), sin limpiar a mano.');
       const{cuitPorKey,avisos}=resolverClientes(recCta,[[recCanje,'Contratos'],[recChq,'Cheques'],[recNeg,'Pte Facturar']]);
       const dirCta=recCta.directorio||{};
       // Prioridad del CUIT: archivos del tablero → base cargada en el recuadro → base fija del código
@@ -3004,6 +3016,10 @@ function App(){
     setLoading(true);setError(null);
     try{
       const data=await processFiles(files,params);
+      // Se guarda con qué parámetros se calculó: si la cotización llega después de
+      // generar, el tablero tiene que seguir mostrando el TC con el que están hechos
+      // los números, no el nuevo. Si no, el PDF declara un TC que no usó.
+      data.usados={fechaTablero:params.fechaTablero,tc:params.tc,precios:{...params.precios}};
       setResult(data);setShowParams(false);setTab('vencido');setSearch('');setFilter('todos');setMinDeuda('');
       setDvCorte(params.fechaTablero);setDvTc(params.tc);
     }catch(e){setError('Error procesando los archivos: '+e.message);}
@@ -3157,6 +3173,12 @@ function App(){
   const dvAll=useMemo(()=>result?dvRows(result.recs,parseISODate(dvCorte),dvTc,params.precios,dvState):[],
     [result,dvCorte,dvTc,params.precios,dvState]);
 
+  // ¿La cotización cambió después de generar el tablero?
+  const usados=(result&&result.usados)||params;
+  const cotizNueva=!!result&&num(usados.tc)!==num(params.tc);
+  // Un tablero sin un solo cliente no se publica: sería compartir "no hay deuda"
+  const sinClientes=!!result&&!(result.periods||[]).some(p=>(p.rows||[]).length>0);
+
   return h('div',{className:'app'},
     h('header',{className:'app-header'},
       h('div',{className:'header-inner'},
@@ -3180,8 +3202,10 @@ function App(){
         h('div',{className:'header-actions'},
           h('button',{className:'btn btn-ghost',onClick:()=>{setResult(null);setShowParams(true);setNavTab('tablero');}},'← Nueva consulta'),
           h('button',{className:'btn btn-ghost',onClick:()=>window.print()},'🖨 PDF'),
-          h('button',{className:'btn btn-primary',onClick:()=>exportToExcel(result.periods,params,obs,{rows:dvAll.filter(r=>!r.quitado),corte:dvCorte,tc:dvTc},consExport)},'↓ Exportar Excel'),
-          h('button',{className:'btn btn-primary',onClick:handlePublicar,disabled:publishState.status==='loading'},
+          h('button',{className:'btn btn-primary',onClick:()=>exportToExcel(result.periods,result.usados||params,obs,{rows:dvAll.filter(r=>!r.quitado),corte:dvCorte,tc:dvTc},consExport)},'↓ Exportar Excel'),
+          h('button',{className:'btn btn-primary',onClick:handlePublicar,
+            disabled:publishState.status==='loading'||sinClientes,
+            title:sinClientes?'El tablero no tiene ningún cliente: revisá los archivos antes de publicar':null},
             publishState.status==='loading'?'Publicando…':'📤 Publicar para compartir'),
         )
       ),
@@ -3201,9 +3225,9 @@ navTab==='deudavencida'?'Deuda Vencida'
             :navTab==='cobros'?'Cobros proyectados'
             :(esCons?'Consolidado por mes':activePeriod.label)))),
       h('div',{className:'ph-meta'},
-        h('div',{},'Fecha del tablero: '+fmtFechaISO(params.fechaTablero)),
+        h('div',{},'Fecha del tablero: '+fmtFechaISO((result.usados||params).fechaTablero)),
         navTab==='deudavencida'?h('div',{},'Corte: '+fmtFechaISO(dvCorte)+' · TC $'+num(dvTc).toLocaleString('es-AR'))
-          :h('div',{},'TC $'+num(params.tc).toLocaleString('es-AR')),
+          :h('div',{},'TC $'+num((result.usados||params).tc).toLocaleString('es-AR')),
         h('div',{},'Emitido el '+new Date().toLocaleDateString('es-AR')))
     ),
 
@@ -3286,11 +3310,14 @@ navTab==='deudavencida'?'Deuda Vencida'
           )
         ),
         !esCons&&h('div',{className:'params-mini-bar'},
-          h('span',{},'📅 Tablero al '+fmtFechaISO(params.fechaTablero)),
-          h('span',{},'💵 TC $'+params.tc.toLocaleString('es-AR')),
-          h('span',{},'🌱 Soja USD '+(params.precios.sojaUSD||0)+'/tn'),
-          h('span',{},'🌽 Maíz USD '+(params.precios.maizUSD||0)+'/tn'),
-          h('span',{},'🌾 Trigo USD '+(params.precios.trigoUSD||0)+'/tn'),
+          h('span',{},'📅 Tablero al '+fmtFechaISO(usados.fechaTablero)),
+          h('span',{},'💵 TC $'+num(usados.tc).toLocaleString('es-AR')),
+          h('span',{},'🌱 Soja USD '+(usados.precios.sojaUSD||0)+'/tn'),
+          h('span',{},'🌽 Maíz USD '+(usados.precios.maizUSD||0)+'/tn'),
+          h('span',{},'🌾 Trigo USD '+(usados.precios.trigoUSD||0)+'/tn'),
+          cotizNueva?h('span',{className:'cotiz-nueva',title:'Los números de abajo están hechos con el TC de arriba'},
+            '↻ Llegó una cotización nueva (TC $'+num(params.tc).toLocaleString('es-AR')+
+            '): volvé a generar el tablero para usarla'):null,
         ),
         esCons
           ?h(ConsolidadoView,{cons:consData,search,metrica:consMetrica,onMetrica:setConsMetrica,
