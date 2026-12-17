@@ -1644,14 +1644,20 @@ function armarReporte(filas,corte){
       usd:(canjePorCliente[c.cliente]||0)>0?Math.max(0,Math.min(canjePorCliente[c.cliente],c.mas30)):0}))
     .filter(d=>d.usd>0.005).sort((a,b)=>b.usd-a.usd);
   const mas30Canje=sum(canjeDetalle,d=>d.usd);
-  const nCanjeVencido=logistica.filter(l=>l.entregaVencida).length;
+  // Ojo: NO alcanza con contar los contratos con entrega vencida. Un contrato de un
+  // cliente cuya deuda está entera dentro de los 30 días aporta cero a este indicador,
+  // y contarlo hace que el texto diga "6 contratos" al lado de una lista de 2 clientes.
+  // Lo que se cuenta es lo que efectivamente está adentro del porcentaje.
+  const clientesConCanje=new Set(canjeDetalle.map(d=>d.cliente));
+  const nCanjeVencido=canjeDetalle.length;                                   // clientes
+  const nCttosCanje=logistica.filter(l=>l.entregaVencida&&clientesConCanje.has(l.cliente)).length;
 
   const pctMas30=totalVencido>0?totalMas30/totalVencido:0;
   const pctMas30Canje=totalVencido>0?mas30Canje/totalVencido:0;
   return{
     fecha:corte,fechaTexto:repFecha(corte),
     totalVencido,totalDescubierto:sum(clientes,c=>c.descubierto),totalMas30,pctMas30,
-    mas30Canje,pctMas30Canje,nCanjeVencido,canjeDetalle,
+    mas30Canje,pctMas30Canje,nCanjeVencido,nCttosCanje,canjeDetalle,
     dentroDelLimite:pctMas30<=REP_LIMITE_MAS30,
     buckets:[0,1,2,3].map(i=>sum(clientes,c=>c.buckets[i])),
     aSeguir,logistica,nClientes:clientes.length,cubiertos,
@@ -1782,8 +1788,8 @@ async function generarMailReporte(R,destinos){
       {valor:(R.pctMas30*100).toFixed(1).replace('.',',')+'%',
        etiqueta:'Vencido +30d · '+(R.dentroDelLimite?'dentro del 20%':'supera el 20%')},
     ].concat(R.nCanjeVencido>0?[{valor:'USD '+repUSD(R.mas30Canje),
-       etiqueta:(R.pctMas30Canje*100).toFixed(1).replace('.',',')+' pts de ese vencido +30d son canje con entrega vencida ('+
-         R.nCanjeVencido+(R.nCanjeVencido===1?' contrato)':' contratos)')}]:[]),m)
+       etiqueta:(R.pctMas30Canje*100).toFixed(1).replace('.',',')+'% del vencido es canje con entrega vencida · '+
+         R.nCanjeVencido+(R.nCanjeVencido===1?' cliente':' clientes')}]:[]),m)
     +MailFyo.etiqueta('Vencido por antigüedad')
     +img('fyo-reporte-g1','Vencido por antigüedad, en USD',605)
     +MailFyo.etiqueta('Vencido vs. descubierto · 8 clientes con más descubierto')
@@ -1908,7 +1914,7 @@ async function generarExcelReporte(R){
    {col:4,et:'Descubierto',f:'=I'+rTot,fmt:'#,##0',nota:'USD · sin respaldo'},
    {col:6,et:'Vencido a +30 días',f:'=(E'+rTot+'+F'+rTot+'+G'+rTot+')/C'+rTot,fmt:'0.0%',
     nota:'límite 20%'+(R.nCanjeVencido>0
-      ?' · '+(R.pctMas30Canje*100).toFixed(1).replace('.',',')+' pts son canje con entrega vencida (USD '+repUSD(R.mas30Canje)+')'
+      ?' · '+(R.pctMas30Canje*100).toFixed(1).replace('.',',')+'% es canje con entrega vencida (USD '+repUSD(R.mas30Canje)+' en '+R.nCanjeVencido+' clientes)'
       :'')},
    {col:8,et:'Clientes a seguir',f:'=COUNTA(B'+ini+':B'+fin+')',fmt:'0',nota:'de '+R.nClientes+' con vencido'},
   ].forEach(k=>{
@@ -2806,9 +2812,10 @@ function ReporteView({filas,corte,sinNegocios}){
     {v:(R.pctMas30*100).toFixed(1).replace('.',',')+'%',
      l:'Vencido a +30 días · límite 20%',alerta:!R.dentroDelLimite,
      extra:R.nCanjeVencido>0
-       ?'De ese total, '+(R.pctMas30Canje*100).toFixed(1).replace('.',',')+
-         ' puntos son canje con entrega vencida — USD '+repUSD(R.mas30Canje)+
-         ' en '+R.nCanjeVencido+(R.nCanjeVencido===1?' contrato':' contratos')
+       ?'De ese total: '+(R.pctMas30Canje*100).toFixed(1).replace('.',',')+
+         '% es canje con entrega vencida — USD '+repUSD(R.mas30Canje)+
+         ' en '+R.nCanjeVencido+(R.nCanjeVencido===1?' cliente':' clientes')+
+         ' ('+R.nCttosCanje+(R.nCttosCanje===1?' contrato)':' contratos)')
        :null,
      lista:R.canjeDetalle||[]},
     {v:String(R.aSeguir.length),l:'Clientes a seguir'},
