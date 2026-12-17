@@ -462,6 +462,14 @@ td.dv-c-quitar{text-align:center;padding:6px 6px!important}
 
 .cotiz-nueva{background:#FEF3C7;border:1px solid #FCD34D;color:#92400E;border-radius:20px;padding:2px 10px;font-weight:600}
 @media print{.cotiz-nueva{display:none}}
+.rep-kpi-canje{margin-top:10px;padding-top:9px;border-top:1px dashed var(--gray-200);font-size:.72rem;line-height:1.45;color:var(--gray-600)}
+.rep-kpi.alerta .rep-kpi-canje{border-top-color:#f0b9b7;color:#7f2d2a}
+.rep-kpi-lista{margin-top:9px;display:flex;flex-direction:column;gap:3px}
+.rep-kpi-lista>div{display:flex;align-items:baseline;gap:8px;font-size:.71rem;line-height:1.35}
+.rep-kpi-lista .rkl-c{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rep-kpi-lista .rkl-u{margin-left:auto;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.rep-kpi-lista .rkl-mas{font-style:italic;opacity:.75;display:block;margin-top:2px}
+.rep-kpi.alerta .rep-kpi-lista{color:#7f2d2a}
 </style>
 </head>
 <body><div id="root"></div>
@@ -1551,6 +1559,7 @@ return {armarMail,armarEnvio,vistaPrevia,saludo,parrafo,etiqueta,tabla,tarjeta,b
 
 const REP_MIN_DESCUBIERTO=1000;   // USD: piso de descubierto para listar un cliente
 const REP_LIMITE_MAS30=0.20;      // regla del 20%
+const REP_TOPE_LISTA_CANJE=8;     // clientes que se listan en la tarjeta; el resto va resumido
 
 // "USD 55.499" → 55499 · "281 mil usd" → 281000 · "1.043.566 usd" → 1043566.
 // La moneda puede ir ANTES del número —así los escribe el propio tablero:
@@ -1621,10 +1630,28 @@ function armarReporte(filas,corte){
   }));
   logistica.sort((a,b)=>(b.entregaVencida-a.entregaVencida)||(b.usd-a.usd));
 
+  // Qué parte del vencido a +30 días está respaldada por contratos de canje cuya
+  // entrega YA venció. Se topea con lo que ese cliente debe a +30 días: un contrato
+  // no puede explicar más mora que la que el cliente efectivamente tiene.
+  const canjePorCliente={};
+  logistica.forEach(l=>{if(l.entregaVencida)
+    canjePorCliente[l.cliente]=(canjePorCliente[l.cliente]||0)+l.usd;});
+  // Sólo cuentan los clientes que tienen un contrato vencido, y nunca en negativo:
+  // hay clientes con saldo a favor a +30 días, y sin este piso restarían del total.
+  // Por cliente, lo que su canje vencido explica de la mora a +30 días. Es el importe
+  // topeado, no el valor del contrato: así la lista suma exactamente el total de arriba.
+  const canjeDetalle=clientes.map(c=>({cliente:c.cliente,
+      usd:(canjePorCliente[c.cliente]||0)>0?Math.max(0,Math.min(canjePorCliente[c.cliente],c.mas30)):0}))
+    .filter(d=>d.usd>0.005).sort((a,b)=>b.usd-a.usd);
+  const mas30Canje=sum(canjeDetalle,d=>d.usd);
+  const nCanjeVencido=logistica.filter(l=>l.entregaVencida).length;
+
   const pctMas30=totalVencido>0?totalMas30/totalVencido:0;
+  const pctMas30Canje=totalVencido>0?mas30Canje/totalVencido:0;
   return{
     fecha:corte,fechaTexto:repFecha(corte),
     totalVencido,totalDescubierto:sum(clientes,c=>c.descubierto),totalMas30,pctMas30,
+    mas30Canje,pctMas30Canje,nCanjeVencido,canjeDetalle,
     dentroDelLimite:pctMas30<=REP_LIMITE_MAS30,
     buckets:[0,1,2,3].map(i=>sum(clientes,c=>c.buckets[i])),
     aSeguir,logistica,nClientes:clientes.length,cubiertos,
@@ -1754,7 +1781,9 @@ async function generarMailReporte(R,destinos){
       {valor:'USD '+repUSD(R.totalDescubierto),etiqueta:'Descubierto'},
       {valor:(R.pctMas30*100).toFixed(1).replace('.',',')+'%',
        etiqueta:'Vencido +30d · '+(R.dentroDelLimite?'dentro del 20%':'supera el 20%')},
-    ],m)
+    ].concat(R.nCanjeVencido>0?[{valor:'USD '+repUSD(R.mas30Canje),
+       etiqueta:(R.pctMas30Canje*100).toFixed(1).replace('.',',')+' pts de ese vencido +30d son canje con entrega vencida ('+
+         R.nCanjeVencido+(R.nCanjeVencido===1?' contrato)':' contratos)')}]:[]),m)
     +MailFyo.etiqueta('Vencido por antigüedad')
     +img('fyo-reporte-g1','Vencido por antigüedad, en USD',605)
     +MailFyo.etiqueta('Vencido vs. descubierto · 8 clientes con más descubierto')
@@ -1877,7 +1906,10 @@ async function generarExcelReporte(R){
   ws.getRow(8).height=22;ws.getRow(9).height=38;ws.getRow(10).height=20;
   [{col:2,et:'Deuda vencida total',f:'=C'+rTot,fmt:'#,##0',nota:'USD · toda la cartera'},
    {col:4,et:'Descubierto',f:'=I'+rTot,fmt:'#,##0',nota:'USD · sin respaldo'},
-   {col:6,et:'Vencido a +30 días',f:'=(E'+rTot+'+F'+rTot+'+G'+rTot+')/C'+rTot,fmt:'0.0%',nota:'límite 20%'},
+   {col:6,et:'Vencido a +30 días',f:'=(E'+rTot+'+F'+rTot+'+G'+rTot+')/C'+rTot,fmt:'0.0%',
+    nota:'límite 20%'+(R.nCanjeVencido>0
+      ?' · '+(R.pctMas30Canje*100).toFixed(1).replace('.',',')+' pts son canje con entrega vencida (USD '+repUSD(R.mas30Canje)+')'
+      :'')},
    {col:8,et:'Clientes a seguir',f:'=COUNTA(B'+ini+':B'+fin+')',fmt:'0',nota:'de '+R.nClientes+' con vencido'},
   ].forEach(k=>{
     for(const col of[k.col,k.col+1])for(const r of[8,9,10]){
@@ -2772,7 +2804,13 @@ function ReporteView({filas,corte,sinNegocios}){
     {v:'USD '+repUSD(R.totalVencido),l:'Deuda vencida total'},
     {v:'USD '+repUSD(R.totalDescubierto),l:'Descubierto'},
     {v:(R.pctMas30*100).toFixed(1).replace('.',',')+'%',
-     l:'Vencido a +30 días · límite 20%',alerta:!R.dentroDelLimite},
+     l:'Vencido a +30 días · límite 20%',alerta:!R.dentroDelLimite,
+     extra:R.nCanjeVencido>0
+       ?'De ese total, '+(R.pctMas30Canje*100).toFixed(1).replace('.',',')+
+         ' puntos son canje con entrega vencida — USD '+repUSD(R.mas30Canje)+
+         ' en '+R.nCanjeVencido+(R.nCanjeVencido===1?' contrato':' contratos')
+       :null,
+     lista:R.canjeDetalle||[]},
     {v:String(R.aSeguir.length),l:'Clientes a seguir'},
   ];
 
@@ -2847,7 +2885,17 @@ function ReporteView({filas,corte,sinNegocios}){
     h('div',{className:'rep-kpis'},IND.map((k,i)=>
       h('div',{key:i,className:'rep-kpi'+(k.alerta?' alerta':'')},
         h('div',{className:'rep-kpi-v'},k.v),
-        h('div',{className:'rep-kpi-l'},k.l)))),
+        h('div',{className:'rep-kpi-l'},k.l),
+        k.extra?h('div',{className:'rep-kpi-canje'},k.extra):null,
+        (k.lista&&k.lista.length)?h('div',{className:'rep-kpi-lista'},
+          k.lista.slice(0,REP_TOPE_LISTA_CANJE).map((d,j)=>
+            h('div',{key:j,title:d.cliente},
+              h('span',{className:'rkl-c'},nombreCorto(d.cliente,26)),
+              h('span',{className:'rkl-u'},'USD '+repUSD(d.usd)))),
+          k.lista.length>REP_TOPE_LISTA_CANJE
+            ?h('div',{className:'rkl-mas'},'+'+(k.lista.length-REP_TOPE_LISTA_CANJE)+
+               ' clientes más — USD '+repUSD(k.lista.slice(REP_TOPE_LISTA_CANJE).reduce((a,d)=>a+d.usd,0)))
+            :null):null))),
 
     h('div',{className:'rep-graficos'},
       graf?[h('img',{key:'a',src:'data:image/png;base64,'+graf.g1,alt:'Vencido por antigüedad'}),
